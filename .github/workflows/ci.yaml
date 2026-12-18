@@ -1,0 +1,137 @@
+name: Application CI Pipeline
+
+on:
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cicd-demo-release
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ${{ vars.DOCKERHUB_USERNAME }}/cicd-demo-app
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  build-test-scan-publish:
+    name: Build, Test, Scan and Publish
+    runs-on: ubuntu-24.04
+
+    steps:
+
+      # Stage 1 - Checkout Source Code
+
+      - name: Checkout Application Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Stage 2 - Secret Detection
+
+      - name: Gitleaks Secret Scan
+        run: |
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE:/repo:ro" \
+            ghcr.io/gitleaks/gitleaks:latest \
+            git /repo --redact
+
+      # Stage 3 - Configure Python
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Stage 4 - Install Dependencies
+
+      - name: Install Dependencies
+        run: |
+          pip install -r requirements-dev.txt
+
+      # Stage 5 - Application Testing
+
+      - name: Run Pytest
+        run: |
+          python -m pytest -v
+
+      # Stage 6 - Build Docker Image
+
+      - name: Build Docker Image
+        run: |
+          docker build --pull -t "$IMAGE_NAME:$IMAGE_TAG" .
+
+      # Stage 7 - Container Vulnerability Scan
+
+      - name: Trivy Image Scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: image
+          scan-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      # Stage 8 - Docker Hub Authentication
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # Stage 9 - Publish Docker Image
+
+      - name: Push Docker Image
+        run: |
+          docker push "$IMAGE_NAME:$IMAGE_TAG"
+
+  update-gitops:
+    name: Update GitOps Repository
+    runs-on: ubuntu-24.04
+
+    needs:
+      - build-test-scan-publish
+
+    steps:
+
+      # Stage 10 - Checkout GitOps Repository
+
+      - name: Checkout GitOps Repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.GITOPS_REPOSITORY }}
+          token: ${{ secrets.GITOPS_TOKEN }}
+          ref: main
+
+      # Stage 11 - Update Kustomize Image Version
+
+      - name: Update Image Tag
+        run: |
+          sed -i "s|newTag:.*|newTag: \"$IMAGE_TAG\"|" \
+            kubernetes/kustomization.yaml
+
+          cat kubernetes/kustomization.yaml
+
+      # Stage 12 - Commit and Push GitOps Changes
+
+      - name: Commit and Push Changes
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add kubernetes/kustomization.yaml
+
+          if git diff --cached --quiet; then
+            echo "Image version is already updated"
+          else
+            git commit -m "Deploy application image $IMAGE_TAG"
+            git push origin main
+          fi
