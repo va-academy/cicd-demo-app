@@ -5,7 +5,7 @@ app = Flask(__name__)
 
 @app.route("/")
 def home():
-    return "Welcome to Vyomanant Academy - Version 2\n"
+    return "Welcome to Vyomanant Academy - Version 3\n"
 
 
 @app.route("/health")
